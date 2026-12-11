@@ -1,0 +1,372 @@
+---
+title: "Final Project"
+author: "Ethan Roberts"
+format:
+  html:
+    toc: true
+    toc-location: left
+    embed-resources: true
+jupyter: python3
+---
+
+Bookselling looks old-fashioned, but it is still big business. Online stores compete on what they stock, how they price it, and whether readers trust the ratings. In this project I play consultant to a small online bookstore. I pull reader-demand data from the Open Library API and scrape the store's full catalog (1,000 books) from Books to Scrape, then combine the two to decide what the store should stock more of.
+
+Every table is built with `requests` and `BeautifulSoup`. Scraped results are cached to files after the first run, so re-rendering does not hit the sites again.
+
+## Step 1: Open Library API
+
+Open Library has a free API that needs no key. The subjects endpoint returns the most-published works for a subject, along with the total number of works in that subject. I start with a single subject to see the shape of the JSON.
+
+```{python}
+import requests
+import pandas as pd
+import numpy as np
+import time
+import os
+
+ol_headers = {
+  'User-Agent': 'FinalProjectBookstore/1.0 (student class project)'
+}
+
+ol_subject = "mystery"
+
+ol_link = "https://openlibrary.org/subjects/{}.json?limit={}".format(
+  ol_subject, 100)
+
+ol_request = requests.get(ol_link, headers=ol_headers)
+
+ol_json = ol_request.json()
+```
+
+```{python}
+works_data = ol_json['works']
+
+ol_data = pd.DataFrame(works_data)
+
+ol_data['subject'] = ol_json['name']
+
+ol_data['work_count'] = ol_json['work_count']
+
+def first_author(x):
+  try:
+    return x[0]['name']
+  except (TypeError, IndexError, KeyError):
+    return None
+
+ol_data['author'] = ol_data['authors'].apply(first_author)
+
+ol_data = ol_data.reindex(columns=['title', 'author', 'first_publish_year',
+                                   'edition_count', 'subject', 'work_count'])
+ol_data.head()
+```
+
+Now the same request for every subject the store sells, inside one loop. The subject keys match categories that exist in the store's catalog in Step 2.
+
+```{python}
+subjects = ['mystery', 'romance', 'fantasy', 'science_fiction',
+            'history', 'poetry', 'horror', 'biography']
+
+def first_author(x):
+  try:
+    return x[0]['name']
+  except (TypeError, IndexError, KeyError):
+    return None
+
+if not os.path.exists("openlibrary_subjects.csv"):
+  all_subject_tables = []
+
+  for subject in subjects:
+    try:
+      link = "https://openlibrary.org/subjects/{}.json?limit=100".format(subject)
+      ol_request = requests.get(link, headers=ol_headers)
+      ol_json = ol_request.json()
+      subject_df = pd.DataFrame(ol_json['works'])
+      subject_df['subject_key'] = subject
+      subject_df['work_count'] = ol_json['work_count']
+      subject_df['author'] = subject_df['authors'].apply(first_author)
+      all_subject_tables.append(subject_df.reindex(columns=[
+        'title', 'author', 'first_publish_year', 'edition_count',
+        'subject_key', 'work_count']))
+    except Exception:
+      print(f"Error occurred while fetching subject: {subject}")
+      continue
+    time.sleep(np.random.uniform(0.5, 1.25))
+
+  ol_all = pd.concat(all_subject_tables, ignore_index=True)
+  ol_all.to_csv("openlibrary_subjects.csv", index=False)
+
+ol_all = pd.read_csv("openlibrary_subjects.csv")
+ol_all.head()
+```
+
+Total works per subject, a rough measure of how big each genre is.
+
+```{python}
+import seaborn as sns
+import matplotlib.pyplot as plt
+
+subject_size = ol_all.groupby("subject_key")["work_count"].first().sort_values(ascending=False)
+
+sns.barplot(x=subject_size.index, y=subject_size.values)
+plt.xticks(rotation=45)
+plt.ylabel("Total works on Open Library")
+plt.title("Genre size by subject")
+plt.show()
+```
+
+Graph of when each genre's most-published works were first published, by decade. The x-axis is the decade of first publication, and the y-axis is the number of works in that decade.
+
+```{python}
+ol_all['decade'] = (ol_all['first_publish_year'] // 10) * 10
+
+decade_counts = ol_all.dropna(subset=['decade']).groupby(
+  ['decade', 'subject_key']).size().reset_index(name='works')
+
+sns.lineplot(data=decade_counts, x='decade', y='works', hue='subject_key')
+plt.title("Top works by decade of first publication")
+plt.show()
+```
+
+answer: (Describe the general trend you see once the code runs, e.g., which genres are largest and whether their most-published works are classics or recent.)
+
+## Step 2: Scrape the store catalog
+
+Books to Scrape (https://books.toscrape.com) is a 50-page online store with 20 books per page. Each page is downloaded once and saved into a `pages` folder.
+
+```{python}
+headers = {
+  'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9'
+}
+
+os.makedirs("pages", exist_ok=True)
+
+for page in range(1, 51):
+  path = f"pages/page-{page:02d}.html"
+  if os.path.exists(path):
+    continue
+  link = f"https://books.toscrape.com/catalogue/page-{page}.html"
+  try:
+    books_page = requests.get(link, headers=headers)
+    books_page.encoding = "utf-8"
+    with open(path, "w", encoding="utf-8") as file:
+      file.write(books_page.text)
+  except Exception:
+    print(f"Error occurred while fetching link: {link}")
+    continue
+  time.sleep(np.random.uniform(0.5, 1.25))
+```
+
+Read the saved pages back in with `glob.glob` and pull each book out of its `article.product_pod` block, all within a single iterator.
+
+```{python}
+import glob as glob
+from bs4 import BeautifulSoup
+
+pages = sorted(glob.glob("pages/*.html"))
+book_list = []
+
+for page in pages:
+  with open(page, "r", encoding="utf-8") as file:
+    page_content = BeautifulSoup(file.read(), 'html.parser')
+  for book in page_content.select("article.product_pod"):
+    book_list.append({
+      'title': book.select("h3 a")[0].get('title'),
+      'price': book.select(".price_color")[0].text,
+      'rating': book.select(".star-rating")[0].get('class')[1],
+      'availability': book.select(".availability")[0].get_text(strip=True),
+      'link': "https://books.toscrape.com/catalogue/" + book.select("h3 a")[0].get('href')
+    })
+
+books_df = pd.DataFrame(book_list)
+books_df.head()
+```
+
+The star rating is stored as a word in the class name ("Three"), and the price has a currency sign, so both need cleaning.
+
+```{python}
+rating_map = {'One': 1, 'Two': 2, 'Three': 3, 'Four': 4, 'Five': 5}
+
+books_df['rating_num'] = books_df['rating'].map(rating_map)
+
+books_df['price_num'] = books_df['price'].str.extract(r"(\d+\.\d+)")[0].astype(float)
+```
+
+* Correlation between price and rating
+
+```{python}
+books_df[["price_num", "rating_num"]].corr()
+```
+
+** How are the ratings distributed?
+
+```{python}
+books_df["rating_num"].value_counts().sort_index()
+```
+
+*** What is the average price at each rating level?
+
+```{python}
+books_df.groupby("rating_num")["price_num"].mean()
+```
+
+**** Which words show up most often in titles?
+
+```{python}
+stop_words = ['the', 'a', 'of', 'and', 'in', 'to', 'an', 'on', 'for', 'is',
+              'with', 'my', 'your', 'how', 'from', 'at', 'you', 'i', 'it']
+
+title_words = books_df["title"].str.lower().str.findall(r"[a-z']+").explode()
+title_words[~title_words.isin(stop_words)].value_counts().head(15)
+```
+
+***** Which book is the most expensive?
+
+```{python}
+books_df.loc[books_df["price_num"].idxmax(), ["title", "price_num", "rating_num"]]
+```
+
+## Step 3: Scrape each book's page
+
+The catalog pages do not show a book's category or how many copies are in stock. Those live on each book's own page. First, a single book to find the right selectors.
+
+```{python}
+import io as IO
+import re
+
+test_page = requests.get(books_df['link'][0], headers=headers)
+test_page.encoding = "utf-8"
+test_content = BeautifulSoup(test_page.text, 'html.parser')
+
+info_df = pd.read_html(IO.StringIO(str(test_content.select("table")[0])), header=None)[0]
+info_df
+```
+
+```{python}
+category = test_content.select("ul.breadcrumb li")[2].get_text(strip=True)
+
+stock = re.search(r"(\d+) available", info_df.iloc[5, 1]).group(1)
+
+description = test_content.select("#product_description ~ p")
+
+pd.DataFrame({
+  'category': [category],
+  'stock': [stock],
+  'upc': [info_df.iloc[0, 1]],
+  'description': [description[0].text if description else None]
+})
+```
+
+Now the same steps for all 1,000 books. This takes roughly 15 minutes the first time, so the results are saved to a csv and reused on every later render.
+
+```{python}
+session = requests.Session()
+session.headers.update(headers)
+
+if os.path.exists("book_details.csv"):
+  done_df = pd.read_csv("book_details.csv")
+  done_links = set(done_df['link'])
+  all_detail_tables = [done_df]
+else:
+  done_links = set()
+  all_detail_tables = []
+
+remaining = [link for link in books_df['link'] if link not in done_links]
+print(f"{len(done_links)} already saved, {len(remaining)} left to scrape")
+
+for count, link in enumerate(remaining, start=1):
+  try:
+    book_page = session.get(link, timeout=10)
+    book_page.encoding = "utf-8"
+    book_content = BeautifulSoup(book_page.text, 'html.parser')
+    info = pd.read_html(IO.StringIO(str(book_content.select("table")[0])), header=None)[0]
+    description = book_content.select("#product_description ~ p")
+    all_detail_tables.append(pd.DataFrame({
+      'link': [link],
+      'category': [book_content.select("ul.breadcrumb li")[2].get_text(strip=True)],
+      'stock': [re.search(r"(\d+) available", info.iloc[5, 1]).group(1)],
+      'upc': [info.iloc[0, 1]],
+      'description': [description[0].text if description else None]
+    }))
+  except Exception:
+    print(f"Error occurred while fetching link: {link}")
+    continue
+
+  if count % 50 == 0 or count == len(remaining):
+    pd.concat(all_detail_tables, ignore_index=True).to_csv("book_details.csv", index=False)
+    print(f"{count} of {len(remaining)} done, saved")
+
+  time.sleep(np.random.uniform(0.1, 0.3))
+
+details_df = pd.read_csv("book_details.csv")
+books_full = books_df.merge(details_df, on="link", how="left")
+books_full.head()
+```
+
+* Which categories have the most titles?
+
+```{python}
+books_full["category"].value_counts().head(10)
+```
+
+** Which categories have the highest average rating (with at least 10 titles)?
+
+```{python}
+category_stats = books_full.groupby("category").agg(
+  titles=("title", "count"),
+  avg_rating=("rating_num", "mean"),
+  avg_price=("price_num", "mean"),
+  total_stock=("stock", "sum")
+)
+
+category_stats[category_stats["titles"] >= 10].sort_values("avg_rating", ascending=False)
+```
+
+*** Which single book has the most copies in stock?
+
+```{python}
+books_full.loc[books_full["stock"].idxmax(), ["title", "category", "stock"]]
+```
+
+## Step 4: Combine demand and supply
+
+Open Library tells us how big each genre is. The store's catalog tells us how much shelf space the store gives it. Matching the two shows where the store may be over- or under-stocked.
+
+```{python}
+category_map = {
+  'mystery': 'Mystery', 'romance': 'Romance', 'fantasy': 'Fantasy',
+  'science_fiction': 'Science Fiction', 'history': 'History',
+  'poetry': 'Poetry', 'horror': 'Horror', 'biography': 'Biography'
+}
+
+demand = ol_all.groupby("subject_key").agg(
+  work_count=("work_count", "first"),
+  avg_editions=("edition_count", "mean")
+).reset_index()
+
+demand["category"] = demand["subject_key"].map(category_map)
+
+combined = demand.merge(category_stats.reset_index(), on="category", how="left")
+
+combined["share_of_works"] = combined["work_count"] / combined["work_count"].sum()
+combined["share_of_titles"] = combined["titles"] / combined["titles"].sum()
+combined["gap"] = combined["share_of_works"] - combined["share_of_titles"]
+
+combined[["category", "work_count", "titles", "avg_rating",
+          "avg_price", "share_of_works", "share_of_titles", "gap"]].sort_values("gap", ascending=False)
+```
+
+```{python}
+sns.scatterplot(data=combined, x="share_of_works", y="share_of_titles", hue="category", s=100)
+plt.plot([0, combined["share_of_works"].max()], [0, combined["share_of_works"].max()],
+         linestyle="--", color="gray")
+plt.xlabel("Share of works on Open Library (demand)")
+plt.ylabel("Share of titles in store (supply)")
+plt.title("Genre demand vs. store shelf space")
+plt.show()
+```
+
+
+
+
